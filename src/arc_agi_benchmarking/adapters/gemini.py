@@ -17,6 +17,14 @@ class _StreamResponse:
         self.usage_metadata = usage_metadata
 
 class GeminiAdapter(ProviderAdapter):
+    """
+    Gemini adapter using the Chats/Interactions API.
+    
+    This adapter uses client.chats.create() and chat.send_message() instead of
+    the lower-level client.models.generate_content() API. The Chats API provides
+    a stateful, conversational interface that automatically manages message history.
+    """
+    
     def init_client(self):
         """Initialize the Gemini client."""
         api_key = os.environ.get("GOOGLE_API_KEY")
@@ -27,6 +35,62 @@ class GeminiAdapter(ProviderAdapter):
         
         client = genai.Client(api_key=api_key)
         return client
+
+    def _build_chat_history(self, messages: list) -> tuple[list[types.Content], str]:
+        """
+        Build chat history from messages list.
+        
+        Returns:
+            tuple: (history_contents, last_user_message)
+                - history_contents: List of Content objects for all but the last message
+                - last_user_message: The content of the last user message to send
+        """
+        contents_list = []
+        for msg in messages:
+            role = msg.get("role")
+            content = msg.get("content", "")
+            if role == "assistant":
+                role = "model"  # Gemini uses 'model' for assistant responses
+
+            if role in ["user", "model"]:
+                contents_list.append(types.Content(role=role, parts=[types.Part(text=content)]))
+            elif role == "system" and content:
+                # System messages should be provided via 'system_instruction' in config
+                if 'system_instruction' not in self.generation_config_dict:
+                    logger.info(
+                        f"System message found in chat history: '{content}'. "
+                        "This will not be used unless 'system_instruction' is set in model_config.kwargs "
+                        "or this adapter is modified to handle it directly in 'contents'."
+                    )
+        
+        # Split: history is all but last message, last_message is the final user input
+        if contents_list:
+            history = contents_list[:-1]  # All messages except the last one
+            last_content = contents_list[-1]
+            # Extract text from the last message's parts
+            last_message = last_content.parts[0].text if last_content.parts else ""
+        else:
+            history = []
+            last_message = ""
+        
+        return history, last_message
+
+    def _create_chat_session(self, history: list[types.Content], config_params: dict):
+        """
+        Create a new chat session using the Chats/Interactions API.
+        
+        Args:
+            history: List of Content objects representing conversation history
+            config_params: Configuration parameters for content generation
+            
+        Returns:
+            A Chat session object
+        """
+        return self.client.chats.create(
+            model=self.model_config.model_name,
+            config=types.GenerateContentConfig(**config_params) if config_params else None,
+            history=history if history else None
+        )
 
     def make_prediction(self, prompt: str, task_id: Optional[str] = None, test_id: Optional[str] = None, pair_index: int = None) -> Attempt:
         """
@@ -134,83 +198,55 @@ class GeminiAdapter(ProviderAdapter):
         return attempt
 
     def chat_completion(self, messages: list):
-        contents_list = []
-        for msg in messages:
-            role = msg.get("role")
-            content = msg.get("content", "")
-            if role == "assistant":
-                role = "model"  # Gemini uses 'model' for assistant responses
-
-            if role in ["user", "model"]:
-                contents_list.append(types.Content(role=role, parts=[types.Part(text=content)]))
-            elif role == "system" and content:
-                # System messages from the input 'messages' list are not directly added to Gemini's 'contents'.
-                # They should be provided via the 'system_instruction' key within self.model_config.kwargs,
-                # which populates self.generation_config_dict for types.GenerateContentConfig.
-                # If 'system_instruction' is not in model_config.kwargs, this message will be effectively ignored
-                # by the Gemini API unless explicitly handled elsewhere or if this adapter's behavior changes.
-                if 'system_instruction' not in self.generation_config_dict:
-                     logger.info(
-                         f"System message found in chat history: '{content}'. "
-                         "This will not be used unless 'system_instruction' is set in model_config.kwargs "
-                         "or this adapter is modified to handle it directly in 'contents'."
-                     )
-                # `pass` ensures these are not added to `contents_list` at this stage.
-                pass
-
+        """
+        Make a chat completion using the Gemini Chats/Interactions API.
+        
+        Uses client.chats.create() to establish a stateful chat session,
+        then chat.send_message() to send the final message and get a response.
+        """
+        # Build history and extract the last message
+        history, last_message = self._build_chat_history(messages)
+        
+        # Prepare config parameters
         config_params = self.generation_config_dict.copy()
 
         try:
-            response = self.client.models.generate_content(
-                model=self.model_config.model_name,
-                contents=contents_list,
-                config=types.GenerateContentConfig(**config_params)
-            )
+            # Create a chat session with history using the Interactions API
+            chat = self._create_chat_session(history, config_params)
+            
+            # Send the last message and get response
+            response = chat.send_message(last_message)
             return response
         except Exception as e:
-            logger.error(f"Error in chat_completion with google.genai: {e}")
+            logger.error(f"Error in chat_completion with Gemini Chats API: {e}")
             if hasattr(e, 'response') and e.response:
-                 logger.error(f"API Error details: {e.response}")
+                logger.error(f"API Error details: {e.response}")
             return None
 
     def chat_completion_stream(self, messages: list):
         """
-        Make a streaming API call to Gemini and return the final complete response.
+        Make a streaming chat completion using the Gemini Chats/Interactions API.
+        
+        Uses client.chats.create() to establish a stateful chat session,
+        then chat.send_message_stream() to stream the response.
         Only the final message is returned after streaming all chunks.
         """
         logger.debug(f"Starting streaming for Gemini model: {self.model_config.model_name}")
 
-        contents_list = []
-        for msg in messages:
-            role = msg.get("role")
-            content = msg.get("content", "")
-            if role == "assistant":
-                role = "model"  # Gemini uses 'model' for assistant responses
-
-            if role in ["user", "model"]:
-                contents_list.append(types.Content(role=role, parts=[types.Part(text=content)]))
-            elif role == "system" and content:
-                if 'system_instruction' not in self.generation_config_dict:
-                     logger.info(
-                         f"System message found in chat history: '{content}'. "
-                         "This will not be used unless 'system_instruction' is set in model_config.kwargs "
-                         "or this adapter is modified to handle it directly in 'contents'."
-                     )
-                pass
+        # Build history and extract the last message
+        history, last_message = self._build_chat_history(messages)
 
         # Prepare config for streaming, removing 'stream' to avoid duplication
         config_params = {k: v for k, v in self.generation_config_dict.items() if k != 'stream'}
 
         try:
-            # Stream the content - we only care about the final result
-            stream = self.client.models.generate_content_stream(
-                model=self.model_config.model_name,
-                contents=contents_list,
-                config=types.GenerateContentConfig(**config_params)
-            )
+            # Create a chat session with history using the Interactions API
+            chat = self._create_chat_session(history, config_params)
+            
+            # Stream the response using send_message_stream
+            stream = chat.send_message_stream(last_message)
 
             # Iterate through all chunks to get to the final response
-            # This prevents connection hangs while we don't care about intermediate results
             # We need to accumulate text chunks since streaming responses may not have .text on individual chunks
             text_chunks = []
             final_chunk = None
@@ -224,7 +260,7 @@ class GeminiAdapter(ProviderAdapter):
                 if chunk_text:
                     text_chunks.append(chunk_text)
 
-                # Log progress every 100 chunks to show it's working
+                # Log progress every chunk to show it's working
                 if chunk_count % 1 == 0:
                     logger.debug(f"Streaming progress: {chunk_count} chunks received")
 
@@ -240,12 +276,15 @@ class GeminiAdapter(ProviderAdapter):
             return _StreamResponse(text=final_text, usage_metadata=usage_metadata)
 
         except Exception as e:
-            logger.error(f"Error in chat_completion_stream with google.genai: {e}")
+            logger.error(f"Error in chat_completion_stream with Gemini Chats API: {e}")
             if hasattr(e, 'response') and e.response:
-                 logger.error(f"API Error details: {e.response}")
+                logger.error(f"API Error details: {e.response}")
             return None
 
     def extract_json_from_response(self, input_response: str) -> Optional[List[List[int]]]:
+        """
+        Extract JSON from a response using a separate chat session.
+        """
         prompt = f"""
         Extract only the JSON of the test output from the following response.
         Remove any markdown code blocks and return only valid JSON.
@@ -270,11 +309,14 @@ class GeminiAdapter(ProviderAdapter):
         }
 
         try:
-            response = self.client.models.generate_content(
+            # Create a simple chat session for extraction
+            chat = self.client.chats.create(
                 model=self.model_config.model_name,
-                contents=prompt, 
                 config=types.GenerateContentConfig(**extract_config_params) if extract_config_params else None
             )
+            
+            # Send the extraction prompt
+            response = chat.send_message(prompt)
             content = response.text.strip()
 
             if content.startswith("```json"):
@@ -289,5 +331,5 @@ class GeminiAdapter(ProviderAdapter):
                 logger.error(f"Failed to decode JSON from extraction response: {content}")
                 return None
         except Exception as e:
-            logger.error(f"Error in extract_json_from_response with google.genai: {e}")
+            logger.error(f"Error in extract_json_from_response with Gemini Chats API: {e}")
             return None
